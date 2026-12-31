@@ -1,0 +1,29 @@
+[package]
+name = "nkg-office"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nkg-ui = { path = "vendor/nkg-ui" }
+eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "clipboard", "wgpu", "x11", "wayland"] }
+egui-phosphor = "0.15"
+image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg"] }
+rfd = "0.17"
+anyhow = "1"
+roxmltree = "0.21"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+rust_xlsxwriter = "0.108"
+lopdf = { version = "0.48", default-features = false }
+hayro = "0.10"
+tempfile = "3"
+
+[dev-dependencies]
+calamine = "0.41"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+strip = true

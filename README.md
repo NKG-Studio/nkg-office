@@ -1,41 +1,48 @@
-# NKG Office
+# NKG Office 桌面版
 
-使用 [NKG UI](https://github.com/NKG-Studio/nkg-ui/tree/d231e22c230d240ceed5e07545455677233891aa) 的本地文件办公 Web 应用。React 19 + TypeScript，按需加载四种格式的编辑器。仓库内的 `ui/` 和 `public/nk.webp` 来自该版本。
+用 Rust 开发的本地办公软件。通过 eframe、egui、wgpu 和 [NKG UI 原生组件](https://github.com/NKG-Studio/nkg-ui/tree/d231e22c230d240ceed5e07545455677233891aa/native) 绘制窗口。无需浏览器、WebView、Node.js、Microsoft Office 或额外的 PDF 动态库。
 
-## 运行
+## Windows 使用
 
-使用 Node.js 24 LTS 和 npm，在仓库根目录执行
+解压便携包后运行 `nkg-office.exe`。支持把文件拖入窗口，也可以从命令行传入单个文件路径。建议使用支持 DirectX 12 或 Vulkan 的 Windows x64 设备。
 
-```sh
-npm ci
-npm run dev
+```powershell
+.\nkg-office.exe "D:\文档\项目计划.xlsx"
 ```
 
-用新版 Chrome 或 Edge 打开终端显示的本地地址。生产环境可以运行 `npm run build` 后将 `dist/` 部署到 HTTPS 站点根目录。`npm run preview` 可预览构建结果。开发和构建脚本会从 pdfjs-dist 复制本地字符映射、标准字体、色彩配置及解码器。
+- Ctrl + O 打开，Ctrl + S 保存，Ctrl + Shift + S 另存为。首次保存导入文档时会建议副本文件名。
+- Ctrl + Z 撤销，Ctrl + Y 重做。编辑历史最多 40 组。返回工作台后可从顶栏切回当前文档。
+- 一次编辑一个文件。最近文件列表仅在本次运行中保留。关闭或替换未保存文档前会提示。
+- 文件写入同目录临时文件，完成后再替换目标。桌面版不读取之前网页保存在 IndexedDB 的草稿，请从旧版导出后打开。
 
-## 文件与草稿
+## 格式范围
 
-从工作台新建文件，或拖入现有文件。单击顶部工作台可暂时切回文件列表。应用一次编辑一个文件。
-
-- Ctrl + O 打开文件。Ctrl + Z 和 Ctrl + Y 撤销、重做，最多回退 50 次编辑。
-- Ctrl + S 将草稿保存在当前浏览器、当前站点的 IndexedDB 中。草稿可能包含原始文件和已删除页面的数据，清理站点数据或更换访问地址后无法从原列表恢复。
-- Ctrl + Shift + S 下载导出文件。建议保留源文件，并检查导出的副本。应用不提供云同步或自动备份。
-
-| 格式 | 可用操作 | 首版限制 |
+| 文件 | 当前支持 | 兼容性限制 |
 | --- | --- | --- |
-| XLSX | 工作表切换和新增，方向键移动，双击或 F2 进入公式栏，多行粘贴，加粗和填色 | 同表四则运算和 SUM、AVERAGE、COUNT、MIN、MAX。部分其他公式仅显示原缓存。日期、格式、合并单元格和图表显示不完整 |
-| PPTX | 新增、复制、调序和放映幻灯片，编辑文本和图片，拖动手柄调整位置和大小 | 按基础对象重建。仅支持常见文本框和 PNG、JPEG 图片，母版、组合、图表、动画和备注可能丢失 |
-| PDF | 分页阅读、缩放、旋转、调序、复制、合并、提取、手写批注 | 笔迹导出后固定。暂不支持编辑原文或加密文件。重组页面可能丢失书签、表单和签名 |
-| DOCX | 标题、段落、文字样式、对齐、列表和嵌入 PNG、JPEG 图片 | 按富文本重建，表格按行转换成文本。分页、页眉页脚和复杂排版可能丢失 |
+| XLSX | 新增与切换工作表、单元格编辑、加粗、填色、多行粘贴、键盘移动、同表四则运算及 SUM、AVERAGE、MIN、MAX、COUNT | 部分公式回退到导入时的缓存。日期可能显示为序号，合并、隐藏状态、复杂样式和图表可能丢失 |
+| PPTX | 新增、复制、移动和删除幻灯片，编辑文本、图片、背景和字号，放映时方向键切页，Esc 退出 | 按 16∶9 重建。母版、动画、组合对象和备注等可能丢失 |
+| PDF | 阅读、缩放、旋转、增删和调序、合并、提取单页、手写批注 | 导出后笔迹固定到页面。不能编辑原文字或打开加密文件。重组页面可能丢失书签、表单和签名 |
+| DOCX | 正文、标题、加粗、斜体、下划线、对齐、列表和图片 | 按段落编辑并重建，不保留段内混合样式、复杂表格、页眉页脚和精确分页 |
 
-仅支持表中列出的扩展名。文件处理使用本机内存，超大文件可能占用较多内存或阻塞界面。
+表格双击或按 F2 编辑公式栏。幻灯片单击对象后在上方编辑文字，拖动对象移动，拖右下角缩放。Word 用「＋ 段落」创建独立段落，回车在段内换行。支持 PNG 和 JPEG 图片。
 
-## 验证
+请保留原始文件。当前实现适合基础文档，不保证复杂文件无损往返。打开文件上限为 256 MiB，OOXML 解压总量上限也为 256 MiB。大文件解析和 PDF 栅格化在本机执行，可能暂时阻塞界面。
 
-```sh
-npm test
-npm run build
-npm audit
+## 构建与测试
+
+安装 rustup、Windows MSVC C++ 构建工具及 Windows SDK，仓库通过 `rust-toolchain.toml` 固定 Rust 1.97.1。
+
+```powershell
+cargo test --locked
+cargo build --locked --release
+.\scripts\package.ps1
 ```
 
-测试使用 Vitest、jsdom 和内存 IndexedDB，覆盖文件读写、表格公式、PDF 批注和工作台草稿流转。真实浏览器中的布局、输入法、触控和下载，以及与第三方办公软件的互操作性需要另行验证。
+可执行文件在 `target/release/nkg-office.exe`，打包脚本生成便携目录、ZIP 和 SHA-256 校验文件。测试使用内存中的 egui 上下文，不打开系统窗口。额外运行 `cargo test --locked samples -- --ignored` 可在 `target/samples/` 生成四种格式的样本。
+
+## 代码与资源
+
+- `vendor/nkg-ui/` 直接使用上面所列提交的原生库源码，`assets/nk.webp` 来自同一版本。应用使用 configure、enable_frost、backdrop、liquid、glass、primary、scroll、fade_scrollbars 和 slider。
+- `assets/blank.pptx` 和 `assets/base.docx` 分别由 PptxGenJS 4.0.1 和 docx 9.23.0 生成，作为内嵌空白 OOXML 模板。运行时由 Rust 写入文档内容和媒体关系。
+- `tests/fixtures/` 是使用 openpyxl、python-pptx、pypdf 和 python-docx 独立生成的导入测试样本。常规构建与测试不依赖 Python。
+- `src/sheet.rs`、`src/slides.rs`、`src/pdf.rs`、`src/word.rs` 实现各自编辑器及文件读写。`src/package.rs` 和 `src/formula.rs` 负责 OOXML 部件和公式计算。

@@ -1,0 +1,7 @@
+*.pdf binary
+*.docx binary
+*.pptx binary
+*.xlsx binary
+*.webp binary
+*.rs text eol=lf
+*.wgsl text eol=lf
