@@ -1,0 +1,27 @@
+:root {
+  color-scheme: dark;
+  --bg: #17181d;
+  --resa-top: #412642, #133338, #1a2841, #281d37, #104449;
+  --resa-middle: #2e1b3d, #102a32, #11152b, #23182e, #0e3c43;
+  --resa-bottom: #103943, #22182a, #161822, #121a2a, #39203d;
+  --panel: rgb(31 35 46 / 14%);
+  --dialog: rgb(25 30 44 / 81%);
+  --lens-radius: 6px;
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n' color-interpolation-filters='sRGB'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.83' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Cpath fill='white' filter='url(%23n)' d='M0 0h160v160H0z'/%3E%3C/svg%3E");
+  --well: rgb(12 14 20 / 42%);
+  --line: rgb(255 255 255 / 14%);
+  --ink: #ebedf4;
+  --muted: #a6adbd;
+  --accent: #ff975f;
+  --primary-fill: #d98050;
+  --accent-ink: #201712;
+  --selected: rgb(255 151 95 / 15%);
+  --radius: 5px;
+  --control: 28px;
+  --gap: 6px;
+  --blur: 16px;
+  --rail: 3px;
+  --thumb: 10px;
+  --scroll-thumb: 4px;
+  --scroll-thumb-active: 7px;
+}
