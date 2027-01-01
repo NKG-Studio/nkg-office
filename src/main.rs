@@ -1,15 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod chrome;
 mod delimited;
+mod find;
 mod formula;
 mod package;
 mod pdf;
 mod sheet;
 mod slides;
 mod table_io;
+mod tabs;
 #[cfg(test)]
 mod tests;
 mod word;
+#[cfg(test)]
+mod workspace_tests;
 use anyhow::Result;
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
@@ -21,6 +25,8 @@ use std::{
 
 #[derive(Default)]
 struct View {
+    find: find::Find,
+    reveal: bool,
     page: usize,
     object: usize,
     cell: sheet::Pos,
@@ -106,6 +112,7 @@ impl Doc {
 }
 
 struct Session {
+    id: usize,
     doc: Doc,
     path: Option<PathBuf>,
     imported: bool,
@@ -118,6 +125,7 @@ struct Session {
 impl Session {
     fn new(doc: Doc, path: Option<PathBuf>) -> Self {
         Self {
+            id: 0,
             doc,
             imported: path.is_some(),
             path,
@@ -137,7 +145,7 @@ impl Session {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("未命名{}.{}", NAMES[k], EXT[k]))
+            .unwrap_or_else(|| format!("未命名{} {}.{}", NAMES[k], self.id, EXT[k]))
     }
     fn undo(&mut self, redo: bool) {
         let (from, to) = if redo {
@@ -147,6 +155,7 @@ impl Session {
         };
         if let Some(old) = from.pop() {
             to.push(std::mem::replace(&mut self.doc, old));
+            self.view.find.invalidate();
             self.dirty = true;
             self.last_edit = -1.;
         }
@@ -162,6 +171,7 @@ impl Session {
         });
         let old = edit.then(|| self.doc.clone());
         let result = self.doc.editor(ui, &mut self.view);
+        self.view.reveal = false;
         if let Some(old) = old
             && old != self.doc
         {
@@ -173,6 +183,7 @@ impl Session {
             }
             self.last_edit = now;
             self.future.clear();
+            self.view.find.invalidate();
             self.dirty = true;
         }
         result
@@ -194,7 +205,7 @@ impl Session {
         }
         EXT[self.doc.kind()]
     }
-    fn save(&mut self, choice: Option<&str>) -> Result<Option<PathBuf>> {
+    fn save(&mut self, choice: Option<&str>, others: &[&Path]) -> Result<Option<PathBuf>> {
         let ext = choice.unwrap_or_else(|| self.default_ext());
         let same = self
             .path
@@ -234,6 +245,7 @@ impl Session {
         } else {
             self.path.clone().unwrap()
         };
+        tabs::check_destination(&path, others)?;
         self.write_to(path, ext).map(Some)
     }
     fn write_to(&mut self, path: PathBuf, ext: &str) -> Result<PathBuf> {
@@ -326,7 +338,10 @@ fn card(ui: &mut Ui, k: usize, cols: usize, card_w: f32) -> Response {
 }
 struct Office {
     logo: TextureHandle,
-    session: Option<Session>,
+    tabs: Vec<Session>,
+    active: usize,
+    reference: Option<usize>,
+    reveal_tab: bool,
     home: bool,
     error: String,
     recent: Vec<PathBuf>,
@@ -347,7 +362,10 @@ impl Office {
         ));
         Self {
             logo: ctx.load_texture("NKG", brand, TextureOptions::LINEAR),
-            session: None,
+            tabs: Vec::new(),
+            active: 0,
+            reference: None,
+            reveal_tab: false,
             home: true,
             error: String::new(),
             recent: vec![],
@@ -355,40 +373,10 @@ impl Office {
             choosing: false,
         }
     }
-    fn discard(&self) -> bool {
-        !self.session.as_ref().is_some_and(|s| s.dirty)
-            || confirm("当前文档有未保存的更改。确定放弃更改？")
-    }
     fn remember(&mut self, path: PathBuf) {
         self.recent.retain(|p| p != &path);
         self.recent.insert(0, path);
         self.recent.truncate(12);
-    }
-    fn replace(&mut self, s: Session) {
-        if !self.discard() {
-            return;
-        }
-        if let Some(p) = s.path.clone() {
-            self.remember(p)
-        }
-        self.epoch += 1;
-        self.choosing = false;
-        self.home = false;
-        self.error.clear();
-        self.session = Some(s)
-    }
-    fn open(&mut self, path: PathBuf) -> Result<()> {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default();
-        anyhow::ensure!(
-            std::fs::metadata(&path)?.len() <= 256 * 1024 * 1024,
-            "文件超过 256 MiB"
-        );
-        let doc = Doc::read(ext, std::fs::read(&path)?)?;
-        self.replace(Session::new(doc, Some(path)));
-        Ok(())
     }
     fn recent_files(&self, ui: &mut Ui) -> Option<PathBuf> {
         let mut chosen = None;
@@ -398,7 +386,7 @@ impl Office {
             if self.recent.is_empty() {
                 ui.add_space(10.);
                 ui.vertical_centered(|ui| {
-                    let hint = "将文件拖到窗口，或按 Ctrl + O 打开本地文件";
+                    let hint = "可一次拖入多个文件，或按 Ctrl + O 多选打开";
                     ui.label(RichText::new(hint).color(kit::MUTED));
                 });
                 ui.add_space(10.);
@@ -434,7 +422,7 @@ impl Office {
                                 for k in row * cols..(row + 1) * cols {
                                     let button = card(ui, k, cols, card_w);
                                     if button.clicked() {
-                                        self.replace(Session::new(Doc::new(k), None))
+                                        self.add(Session::new(Doc::new(k), None))
                                     }
                                 }
                             });
@@ -455,29 +443,23 @@ impl Office {
         if ui.input(|i| i.viewport().close_requested()) && !self.discard() {
             ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
         }
-        if let Some(path) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned())) {
-            self.open(path)?
+        let dropped = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+        if !dropped.is_empty() {
+            self.open_many(dropped.iter().map(|f| f.path().to_owned()));
         }
-        let mut open = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
-        let copy = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S));
-        let mut save = copy || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+        self.shortcuts(ui);
+        let mut open =
+            !self.choosing && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
+        let copy = !self.home
+            && !self.choosing
+            && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S));
+        let mut save = copy
+            || !self.home
+                && !self.choosing
+                && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
         let mut as_copy = copy;
-        if let Some(s) = &mut self.session
-            && !self.home
-        {
-            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
-                s.undo(false)
-            }
-            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Y)) {
-                s.undo(true)
-            }
-        }
         let bar = kit::liquid();
-        if !self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.view.playing && !self.home)
-        {
+        if self.home || !self.tabs.get(self.active).is_some_and(|s| s.view.playing) {
             bar.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.set_height(kit::TOP_BAR - bar.total_margin().sum().y);
@@ -494,27 +476,19 @@ impl Office {
                     {
                         self.home = true
                     }
-                    if let Some(s) = &mut self.session {
-                        let name = format!(
-                            "{} {}{}",
-                            ICONS[s.doc.kind()],
-                            s.name(),
-                            if s.dirty { " *" } else { "" }
-                        );
-                        let w = (ui.available_width() - 495.).clamp(78., 345.);
-                        if ui
-                            .add_sized([w, 28.], Button::selectable(!self.home, name).truncate())
-                            .on_hover_text(s.name())
+                    if !self.home
+                        && ui
+                            .button(format!("{} 搜索", icon::MAGNIFYING_GLASS))
+                            .on_hover_text("搜索当前文档  Ctrl + F")
                             .clicked()
-                        {
-                            self.home = false
-                        }
+                    {
+                        self.tabs[self.active].view.find.start();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         chrome::controls(ui);
                         ui.separator();
                         if !self.home
-                            && let Some(s) = self.session.as_mut()
+                            && let Some(s) = self.tabs.get_mut(self.active)
                         {
                             save |= ui
                                 .add(kit::primary(format!("{} 保存", icon::FLOPPY_DISK)))
@@ -560,17 +534,25 @@ impl Office {
                     });
                 });
             });
+            self.tab_bar(ui);
         }
         if open
-            && let Some(path) = rfd::FileDialog::new()
+            && let Some(paths) = rfd::FileDialog::new()
                 .add_filter("支持的文件", &[table_io::INPUT, &EXT[1..]].concat())
                 .add_filter("表格", table_io::INPUT)
                 .add_filter("演示、PDF 与文档", &EXT[1..])
-                .pick_file()
+                .pick_files()
         {
-            self.open(path)?
+            self.open_many(paths);
         }
-        if let Some(s) = &mut self.session {
+        if !self.home && (save || self.choosing) {
+            let (before, rest) = self.tabs.split_at_mut(self.active);
+            let (s, after) = rest.split_first_mut().unwrap();
+            let others: Vec<_> = before
+                .iter()
+                .chain(after.iter())
+                .filter_map(|s| s.path.as_deref())
+                .collect();
             let mut format = None;
             if save && matches!(s.doc, Doc::Book(_)) && (as_copy || s.path.is_none() || s.imported)
             {
@@ -620,32 +602,27 @@ impl Office {
                 self.choosing = !modal.should_close() && format.is_none();
                 save = format.is_some();
             }
-            if save && let Some(path) = s.save(format)? {
+            if save && let Some(path) = s.save(format, &others)? {
                 self.remember(path)
             }
         }
         if !self.error.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(kit::ACCENT, &self.error);
+            ui.horizontal_top(|ui| {
                 if ui.button("关闭提示").clicked() {
                     self.error.clear()
                 }
+                kit::scroll("open-errors")
+                    .max_height(68.)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(Label::new(RichText::new(&self.error).color(kit::ACCENT)).wrap());
+                    });
             });
         }
         if self.home {
             return self.dashboard(ui);
         }
-        if let Some(s) = &mut self.session {
-            let panel = kit::glass();
-            panel
-                .show(ui, |ui| {
-                    let size = ui.available_size();
-                    ui.set_min_size(size);
-                    ui.push_id(self.epoch, |ui| s.show(ui)).inner
-                })
-                .inner?;
-        }
-        Ok(())
+        self.editors(ui)
     }
 }
 impl eframe::App for Office {
@@ -693,11 +670,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(state) = &cc.wgpu_render_state {
                 kit::enable_frost(&cc.egui_ctx, state)
             }
-            if let Some(path) = std::env::args_os().nth(1)
-                && let Err(e) = office.open(path.into())
-            {
-                office.error = e.to_string()
-            }
+            office.open_many(std::env::args_os().skip(1).map(PathBuf::from));
             Ok(Box::new(office))
         }),
     )?;

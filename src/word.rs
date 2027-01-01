@@ -233,6 +233,14 @@ pub fn ui(ui: &mut Ui, blocks: &mut Vec<Block>, v: &mut View) -> Result<()> {
                                             s.as_str(),
                                             0.,
                                             TextFormat {
+                                                background: if v
+                                                    .find
+                                                    .matches(crate::find::Hit(i, 0, 0))
+                                                {
+                                                    Color32::from_rgb(255, 237, 168)
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                },
                                                 font_id: font.clone(),
                                                 color,
                                                 italics: b.italic,
@@ -301,6 +309,9 @@ pub fn ui(ui: &mut Ui, blocks: &mut Vec<Block>, v: &mut View) -> Result<()> {
                                     v.page = i
                                 }
                                 if v.page == i {
+                                    if v.reveal {
+                                        response.scroll_to_me(Some(Align::Center));
+                                    }
                                     let left = response.rect.left() - 10.;
                                     ui.painter().vline(
                                         left,

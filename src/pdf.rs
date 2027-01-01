@@ -271,9 +271,11 @@ pub fn ui(ui: &mut Ui, pages: &mut Vec<Page>, v: &mut View) -> Result<()> {
     }
     let tex = &v.preview.as_ref().unwrap().texture;
     kit::fade_scrollbars(ui, |ui| {
-        ScrollArea::both()
-            .id_salt(("pdf", v.page))
-            .auto_shrink([false; 2])
+        let mut area = ScrollArea::both().id_salt(("pdf", v.page));
+        if v.reveal {
+            area = area.scroll_offset(Vec2::ZERO);
+        }
+        area.auto_shrink([false; 2])
             .scroll_source(scroll_area::ScrollSource {
                 drag: if v.pen {
                     scroll_area::DragScroll::Never

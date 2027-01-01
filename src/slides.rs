@@ -330,6 +330,9 @@ pub fn ui(ui: &mut Ui, slides: &mut Vec<Slide>, v: &mut View) -> Result<()> {
                             let w = ui.available_width() - 8.;
                             let (r, res) =
                                 ui.allocate_exact_size(vec2(w, w * 9. / 16.), Sense::click());
+                            if v.reveal && v.page == i {
+                                res.scroll_to_me(Some(Align::Center));
+                            }
                             if res.clicked() {
                                 v.page = i;
                                 v.object = 0

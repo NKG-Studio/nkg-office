@@ -263,10 +263,10 @@ fn clickable_cards_and_undo() {
             );
         }
         assert!(!office.home, "{labels:?}");
-        assert_eq!(office.session.as_ref().unwrap().doc.kind(), k);
+        assert_eq!(office.tabs[office.active].doc.kind(), k);
         if k == 0 {
             frame(&mut office, vec![Event::Paste("1\t2\n=SUM(A1:B1)".into())]);
-            let s = office.session.as_mut().unwrap();
+            let s = &mut office.tabs[office.active];
             assert!(s.dirty);
             let Doc::Book(b) = &s.doc else { unreachable!() };
             assert_eq!(display(&b[0].cells, (0, 1)), "3");
@@ -456,7 +456,7 @@ fn headless_workspace() {
         Some(word_doc()),
     ] {
         if let Some(d) = doc {
-            office.replace(Session::new(d, None))
+            office.add(Session::new(d, None))
         }
         for width in [1190., 680.] {
             for _ in 0..2 {
