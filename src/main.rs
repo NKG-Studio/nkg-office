@@ -1,9 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod chrome;
+mod delimited;
 mod formula;
 mod package;
 mod pdf;
 mod sheet;
 mod slides;
+mod table_io;
 #[cfg(test)]
 mod tests;
 mod word;
@@ -74,16 +77,16 @@ impl Doc {
     }
     fn read(ext: &str, data: Vec<u8>) -> Result<Self> {
         Ok(match ext.to_ascii_lowercase().as_str() {
-            "xlsx" => Self::Book(sheet::open(&data)?),
+            ext if table_io::INPUT.contains(&ext) => Self::Book(table_io::open(ext, data)?),
             "pptx" => Self::Slides(slides::open(&data)?),
             "pdf" => Self::Pdf(pdf::open(data)?),
             "docx" => Self::Word(word::open(&data)?),
-            _ => anyhow::bail!("请选择 XLSX、PPTX、PDF 或 DOCX 文件"),
+            _ => anyhow::bail!("请选择支持的表格、PPTX、PDF 或 DOCX 文件"),
         })
     }
     fn encode(&self) -> Result<Vec<u8>> {
         match self {
-            Self::Book(b) => sheet::save(b),
+            Self::Book(b) => table_io::encode(b, 0, "xlsx"),
             Self::Slides(s) => slides::save(s),
             Self::Pdf(p) => pdf::save(p),
             Self::Word(w) => word::save(w),
@@ -174,23 +177,45 @@ impl Session {
         }
         result
     }
-    fn save(&mut self, as_copy: bool) -> Result<()> {
-        let ext = EXT[self.doc.kind()];
-        let path = if as_copy || self.path.is_none() || self.imported {
+    fn default_ext(&self) -> &'static str {
+        if let Doc::Book(sheets) = &self.doc {
+            let ext = self
+                .path
+                .as_deref()
+                .and_then(Path::extension)
+                .and_then(|v| v.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let preferred = table_io::preferred(&ext);
+            if table_io::single(preferred) && table_io::lossy(sheets) {
+                return "xlsx";
+            }
+            return preferred;
+        }
+        EXT[self.doc.kind()]
+    }
+    fn save(&mut self, choice: Option<&str>) -> Result<Option<PathBuf>> {
+        let ext = choice.unwrap_or_else(|| self.default_ext());
+        let same = self
+            .path
+            .as_deref()
+            .and_then(Path::extension)
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+        let path = if choice.is_some() || !same || self.imported {
+            let mut name = PathBuf::from(self.name());
+            if self.imported && same {
+                let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+                name = PathBuf::from(format!("{stem} - 副本.{ext}"))
+            }
+            name.set_extension(ext);
             let mut dialog = rfd::FileDialog::new()
-                .add_filter(ext, &[ext])
-                .set_file_name(self.name());
-            if let Some(path) = &self.path {
-                if let Some(dir) = path.parent() {
-                    dialog = dialog.set_directory(dir)
-                }
-                if self.imported {
-                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                    dialog = dialog.set_file_name(format!("{stem} - 副本.{ext}"))
-                }
+                .add_filter(ext.to_uppercase(), &[ext])
+                .set_file_name(name.to_string_lossy());
+            if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
+                dialog = dialog.set_directory(dir)
             }
             let Some(mut out) = dialog.save_file() else {
-                return Ok(());
+                return Ok(None);
             };
             if out.extension().is_none() {
                 out.set_extension(ext);
@@ -203,19 +228,30 @@ impl Session {
                 && self.path.as_ref() == Some(&out)
                 && !confirm("当前版本仅保留支持的格式，覆盖源文件可能丢失内容。确定覆盖？")
             {
-                return Ok(());
+                return Ok(None);
             }
             out
         } else {
             self.path.clone().unwrap()
         };
-        let data = self.doc.encode()?;
-        write_file(&path, &data)?;
-        self.path = Some(path);
-        self.dirty = false;
-        self.imported = false;
-        self.last_edit = -1.;
-        Ok(())
+        self.write_to(path, ext).map(Some)
+    }
+    fn write_to(&mut self, path: PathBuf, ext: &str) -> Result<PathBuf> {
+        let (bytes, export_only) = match &self.doc {
+            Doc::Book(sheets) => (
+                table_io::encode(sheets, self.view.page.min(sheets.len() - 1), ext)?,
+                table_io::single(ext) && table_io::lossy(sheets),
+            ),
+            _ => (self.doc.encode()?, false),
+        };
+        write_file(&path, &bytes)?;
+        if !export_only {
+            self.path = Some(path.clone());
+            self.dirty = false;
+            self.imported = false;
+            self.last_edit = -1.;
+        }
+        Ok(path)
     }
 }
 
@@ -264,9 +300,13 @@ fn card(ui: &mut Ui, k: usize, cols: usize, card_w: f32) -> Response {
                 });
             });
             ui.label(
-                RichText::new(EXT[k].to_uppercase())
-                    .size(12.)
-                    .color(COLORS[k]),
+                RichText::new(if k == 0 {
+                    "XLSX · XLS · ODS · CSV".into()
+                } else {
+                    EXT[k].to_uppercase()
+                })
+                .size(12.)
+                .color(COLORS[k]),
             );
         })
     });
@@ -291,6 +331,7 @@ struct Office {
     error: String,
     recent: Vec<PathBuf>,
     epoch: usize,
+    choosing: bool,
 }
 impl Office {
     fn new(ctx: &Context, brand: ColorImage) -> Self {
@@ -311,6 +352,7 @@ impl Office {
             error: String::new(),
             recent: vec![],
             epoch: 0,
+            choosing: false,
         }
     }
     fn discard(&self) -> bool {
@@ -330,6 +372,7 @@ impl Office {
             self.remember(p)
         }
         self.epoch += 1;
+        self.choosing = false;
         self.home = false;
         self.error.clear();
         self.session = Some(s)
@@ -440,7 +483,9 @@ impl Office {
                 ui.set_height(kit::TOP_BAR - bar.total_margin().sum().y);
                 ui.horizontal(|ui| {
                     ui.image((self.logo.id(), Vec2::splat(kit::CONTROL)));
-                    ui.label(RichText::new("NKG Office").strong().size(16.));
+                    if ui.available_width() > 820. || self.home {
+                        ui.label(RichText::new("NKG Office").strong().size(16.));
+                    }
                     ui.separator();
                     if ui
                         .selectable_label(self.home, icon::HOUSE)
@@ -456,7 +501,7 @@ impl Office {
                             s.name(),
                             if s.dirty { " *" } else { "" }
                         );
-                        let w = (ui.available_width() - 352.).clamp(82., 345.);
+                        let w = (ui.available_width() - 495.).clamp(78., 345.);
                         if ui
                             .add_sized([w, 28.], Button::selectable(!self.home, name).truncate())
                             .on_hover_text(s.name())
@@ -466,6 +511,8 @@ impl Office {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        chrome::controls(ui);
+                        ui.separator();
                         if !self.home
                             && let Some(s) = self.session.as_mut()
                         {
@@ -509,21 +556,72 @@ impl Office {
                         }
                         .on_hover_text("打开 Ctrl + O")
                         .clicked();
+                        chrome::drag_space(ui);
                     });
                 });
             });
         }
         if open
             && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Office", &EXT)
+                .add_filter("支持的文件", &[table_io::INPUT, &EXT[1..]].concat())
+                .add_filter("表格", table_io::INPUT)
+                .add_filter("演示、PDF 与文档", &EXT[1..])
                 .pick_file()
         {
             self.open(path)?
         }
-        if save && let Some(s) = &mut self.session {
-            s.save(as_copy)?;
-            if let Some(p) = s.path.clone() {
-                self.remember(p)
+        if let Some(s) = &mut self.session {
+            let mut format = None;
+            if save && matches!(s.doc, Doc::Book(_)) && (as_copy || s.path.is_none() || s.imported)
+            {
+                self.choosing = true;
+                save = false;
+            }
+            if self.choosing {
+                let preferred = s.default_ext();
+                let modal = Modal::new(Id::unique("save-format")).show(ui.ctx(), |ui| {
+                    ui.set_width(420.);
+                    ui.heading("另存为");
+                    for (single, title) in [
+                        (false, "工作簿 · 包含所有工作表"),
+                        (true, "仅导出当前工作表的值，不保留公式和样式"),
+                    ] {
+                        ui.label(title);
+                        Grid::new(("formats", single))
+                            .num_columns(2)
+                            .show(ui, |ui| {
+                                for (i, &(ext, name)) in table_io::OUTPUT
+                                    .iter()
+                                    .filter(|(ext, _)| table_io::single(ext) == single)
+                                    .enumerate()
+                                {
+                                    let text = format!("{}  ·  .{ext}", name);
+                                    if ui
+                                        .add_sized(
+                                            [205., 28.],
+                                            Button::selectable(ext == preferred, text),
+                                        )
+                                        .clicked()
+                                    {
+                                        format = Some(ext)
+                                    }
+                                    if i % 2 == 1 {
+                                        ui.end_row()
+                                    }
+                                }
+                            });
+                        ui.separator();
+                    }
+                    ui.small("不运行或另存 VBA 宏。请保留原始文件。");
+                    if ui.button("取消").clicked() {
+                        ui.close()
+                    }
+                });
+                self.choosing = !modal.should_close() && format.is_none();
+                save = format.is_some();
+            }
+            if save && let Some(path) = s.save(format)? {
+                self.remember(path)
             }
         }
         if !self.error.is_empty() {
@@ -552,7 +650,8 @@ impl Office {
 }
 impl eframe::App for Office {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.draw(ui)
+        self.draw(ui);
+        chrome::resize(ui.ctx());
     }
 }
 impl Office {
@@ -576,6 +675,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_app_id("studio.nkg.office")
+            .with_decorations(false)
             .with_inner_size([1190., 780.])
             .with_min_inner_size([680., 480.])
             .with_icon(IconData {

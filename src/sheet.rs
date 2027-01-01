@@ -1,9 +1,6 @@
-use crate::{View, formula::*, package::*};
-use anyhow::{Result, ensure};
+use crate::{View, formula::*, table_io::NumberFormat};
 use eframe::egui::*;
 use nkg_ui as kit;
-use roxmltree::Document;
-use rust_xlsxwriter::{Format, Formula, Workbook};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub type Pos = (u32, u32);
@@ -14,6 +11,7 @@ pub struct Cell {
     pub cache: String,
     pub bold: bool,
     pub fill: Option<[u8; 3]>,
+    pub format: NumberFormat,
 }
 #[derive(Clone, PartialEq)]
 pub struct Sheet {
@@ -33,151 +31,14 @@ impl Sheet {
         c.cache.clear();
     }
 }
-pub fn open(data: &[u8]) -> Result<Vec<Sheet>> {
-    let parts = unpack(data)?;
-    let path = "xl/workbook.xml";
-    let rels = links(&parts, path)?;
-    let doc = Document::parse(xml(&parts, path)?)?;
-    let mut strings = vec![];
-    if let Ok(shared) = xml(&parts, "xl/sharedStrings.xml") {
-        for si in Document::parse(shared)?
-            .descendants()
-            .filter(|n| n.has_tag_name("si"))
-        {
-            strings.push(text(si))
+impl Cell {
+    pub fn number(&self) -> Option<f64> {
+        let s = &self.raw;
+        if s.len() > 15 || (s.starts_with('0') && s.len() > 1 && !s.starts_with("0.")) {
+            return None;
         }
+        s.parse::<f64>().ok().filter(|n| n.is_finite())
     }
-    let mut styles = vec![];
-    if let Ok(style) = xml(&parts, "xl/styles.xml") {
-        let style = Document::parse(style)?;
-        let root = style.root_element();
-        let fonts: Vec<_> = find(root, "fonts")
-            .into_iter()
-            .flat_map(|n| n.children())
-            .filter(|n| n.is_element())
-            .map(|n| find(n, "b").is_some())
-            .collect();
-        let fills: Vec<_> = find(root, "fills")
-            .into_iter()
-            .flat_map(|n| n.children())
-            .filter(|n| n.is_element())
-            .map(|n| {
-                let rgb = find(n, "fgColor")?.attribute("rgb")?;
-                let [_, r, g, b] = u32::from_str_radix(rgb, 16).ok()?.to_be_bytes();
-                Some([r, g, b])
-            })
-            .collect();
-        for xf in find(root, "cellXfs")
-            .into_iter()
-            .flat_map(|n| n.children())
-            .filter(|n| n.is_element())
-        {
-            let idx = |key: &str| {
-                xf.attribute(key)
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(0)
-            };
-            styles.push((
-                fonts.get(idx("fontId")).copied().unwrap_or(false),
-                fills.get(idx("fillId")).copied().flatten(),
-            ))
-        }
-    }
-    let mut sheets = vec![];
-    for node in doc.descendants().filter(|n| n.has_tag_name("sheet")) {
-        let Some(file) = node.attribute((REL, "id")).and_then(|k| rels.get(k)) else {
-            continue;
-        };
-        let sheet = Document::parse(xml(&parts, file)?)?;
-        let mut cells = Cells::new();
-        for node in sheet.descendants().filter(|n| n.has_tag_name("c")) {
-            let Some(pos) = node.attribute("r").and_then(address) else {
-                continue;
-            };
-            let val = find(node, "v").and_then(|n| n.text()).unwrap_or("");
-            let kind = node.attribute("t");
-            let mut cache = String::new();
-            let raw = if let Some(f) = find(node, "f").and_then(|n| n.text()) {
-                cache = val.into();
-                format!("={f}")
-            } else {
-                let mut s = match kind {
-                    Some("s") => val
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|i| strings.get(i))
-                        .cloned()
-                        .unwrap_or_default(),
-                    Some("inlineStr") => text(node),
-                    Some("b") => if val == "1" { "TRUE" } else { "FALSE" }.into(),
-                    _ => val.into(),
-                };
-                if matches!(kind, Some("s" | "inlineStr" | "str"))
-                    && (s.starts_with(['=', '\'']) || s.parse::<f64>().is_ok())
-                {
-                    s.insert(0, '\'')
-                }
-                s
-            };
-            let (bold, fill) = node
-                .attribute("s")
-                .and_then(|v| v.parse::<usize>().ok())
-                .and_then(|i| styles.get(i))
-                .copied()
-                .unwrap_or_default();
-            cells.insert(
-                pos,
-                Cell {
-                    raw,
-                    cache,
-                    bold,
-                    fill,
-                },
-            );
-        }
-        sheets.push(Sheet {
-            name: node.attribute("name").unwrap_or("Sheet").into(),
-            cells: Arc::new(cells),
-        });
-    }
-    ensure!(!sheets.is_empty(), "没有可读取的工作表");
-    Ok(sheets)
-}
-pub fn save(sheets: &[Sheet]) -> Result<Vec<u8>> {
-    let mut book = Workbook::new();
-    for s in sheets {
-        let ws = book.add_worksheet().set_name(&s.name)?;
-        for (&pos, c) in s.cells.iter() {
-            let (x, y) = (pos.0 as u16, pos.1);
-            let mut fmt = Format::new();
-            if c.bold {
-                fmt = fmt.set_bold()
-            }
-            if let Some([r, g, b]) = c.fill {
-                fmt = fmt.set_background_color(u32::from_be_bytes([0, r, g, b]))
-            }
-            let raw = &c.raw;
-            if raw.starts_with('=') && raw.len() > 1 {
-                ws.write_formula_with_format(
-                    y,
-                    x,
-                    Formula::new(raw).set_result(display(&s.cells, pos)),
-                    &fmt,
-                )?;
-            } else if raw.is_empty() {
-                ws.write_blank(y, x, &fmt)?;
-            } else if let Ok(v) = raw.parse::<f64>()
-                && v.is_finite()
-                && raw.len() <= 15
-                && !(raw.len() > 1 && raw.starts_with('0') && !raw.starts_with("0."))
-            {
-                ws.write_number_with_format(y, x, v, &fmt)?;
-            } else {
-                ws.write_string_with_format(y, x, raw.strip_prefix('\'').unwrap_or(raw), &fmt)?;
-            }
-        }
-    }
-    Ok(book.save_to_buffer()?)
 }
 
 pub fn ui(ui: &mut Ui, sheets: &mut Vec<Sheet>, v: &mut View) {
@@ -214,7 +75,7 @@ pub fn ui(ui: &mut Ui, sheets: &mut Vec<Sheet>, v: &mut View) {
     let editing = ui.memory(|m| m.has_focus(id));
     let mut c = s.cells.get(&v.cell).cloned().unwrap_or_default();
     let mut focus = false;
-    if !editing {
+    if !editing && ui.ctx().memory(|m| m.top_modal_layer().is_none()) {
         for event in ui.input(|i| i.events.clone()) {
             match event {
                 Event::Paste(data) => {
@@ -268,6 +129,14 @@ pub fn ui(ui: &mut Ui, sheets: &mut Vec<Sheet>, v: &mut View) {
         if ui.button("清除底色").clicked() {
             c.fill = None
         }
+        ComboBox::from_id_salt("number-format")
+            .width(88.)
+            .selected_text(c.format.label())
+            .show_ui(ui, |ui| {
+                for fmt in NumberFormat::ALL {
+                    ui.selectable_value(&mut c.format, fmt, fmt.label());
+                }
+            });
         ui.label("ƒx");
         let r = ui.add(kit::search(&mut c.raw, "输入内容或公式，如 =SUM(A1:A8)").id(id));
         if r.changed() {
@@ -337,7 +206,7 @@ pub fn ui(ui: &mut Ui, sheets: &mut Vec<Sheet>, v: &mut View) {
                             StrokeKind::Inside,
                         );
                         if let Some(c) = c {
-                            let line = display(&s.cells, pos);
+                            let line = c.format.render(display(&s.cells, pos));
                             let painter = p.with_clip_rect(rect.shrink(3.));
                             let align = if line.parse::<f64>().is_ok() {
                                 Align2::RIGHT_CENTER

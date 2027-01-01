@@ -85,7 +85,7 @@ fn xlsx_independent_reader() -> Result<()> {
             .unwrap(),
         "C3*2"
     );
-    let sheets = sheet::open(&data)?;
+    let sheets = table_io::open("xlsx", data)?;
     let cells = &sheets[0].cells;
     assert!(cells[&(2, 2)].bold);
     assert_eq!(cells[&(2, 2)].fill, Some([127, 225, 121]));
@@ -190,12 +190,15 @@ fn atomic_file_replace() -> Result<()> {
     let path = tmp.path().join("工作表.xlsx");
     write_file(&path, b"old")?;
     write_file(&path, &book().encode()?)?;
-    assert_eq!(sheet::open(&std::fs::read(path)?)?.len(), 2);
+    assert_eq!(table_io::open("xlsx", std::fs::read(path)?)?.len(), 2);
     Ok(())
 }
 #[test]
 fn external_documents() -> Result<()> {
-    let book = sheet::open(include_bytes!("../tests/fixtures/external.xlsx"))?;
+    let book = table_io::open(
+        "xlsx",
+        include_bytes!("../tests/fixtures/external.xlsx").to_vec(),
+    )?;
     assert_eq!(display(&book[0].cells, (3, 2)), "7");
     let blocks = word::open(include_bytes!("../tests/fixtures/external.docx"))?;
     assert_eq!(blocks[0].body, "NKG");
@@ -272,8 +275,166 @@ fn clickable_cards_and_undo() {
             s.undo(true);
             assert!(s.doc != Doc::new(0));
             s.dirty = false;
+            office.choosing = true;
+            frame(&mut office, vec![]);
+            let choices = frame(&mut office, vec![]);
+            for &(ext, _) in table_io::OUTPUT {
+                assert!(
+                    choices.iter().any(|(label, pos)| {
+                        label.ends_with(&format!(".{ext}")) && pos.x < 680. && pos.y < 550.
+                    }),
+                    "{choices:?}"
+                );
+            }
+            assert!(
+                choices
+                    .iter()
+                    .any(|(label, pos)| label == "取消" && pos.y < 550.)
+            );
+            office.choosing = false;
+            frame(&mut office, vec![]);
         }
     }
+}
+
+#[test]
+fn workbook_exports() -> Result<()> {
+    use calamine::{Reader, open_workbook_auto_from_rs};
+    let Doc::Book(mut sheets) = book() else {
+        unreachable!()
+    };
+    let cells = Arc::make_mut(&mut sheets[0].cells);
+    cells.insert(
+        (0, 0),
+        Cell {
+            raw: "0.125".into(),
+            format: table_io::NumberFormat::Percent,
+            ..Default::default()
+        },
+    );
+    cells.insert(
+        (1, 0),
+        Cell {
+            raw: "46327".into(),
+            format: table_io::NumberFormat::Date,
+            ..Default::default()
+        },
+    );
+    for ext in ["xlsx", "xls", "ods", "xltx"] {
+        let bytes = table_io::encode(&sheets, 0, ext)?;
+        let mut independent = open_workbook_auto_from_rs(std::io::Cursor::new(bytes.clone()))?;
+        assert_eq!(independent.sheet_names(), ["Sheet1", "Sheet2"]);
+        let range = independent.worksheet_range("Sheet1")?;
+        assert_eq!(range.get_value((2, 2)).unwrap().to_string(), "22", "{ext}");
+        assert_eq!(range.get_value((2, 3)).unwrap().to_string(), "44", "{ext}");
+        let result = table_io::open(ext, bytes)?;
+        let cells = &result[0].cells;
+        assert_eq!(cells[&(3, 2)].raw, "=C3*2", "{ext}");
+        assert_eq!(
+            cells[&(0, 0)].format.render(display(cells, (0, 0))),
+            "12.50%",
+            "{ext}"
+        );
+        assert_eq!(
+            cells[&(1, 0)].format.render(display(cells, (1, 0))),
+            "2026-11-01",
+            "{ext}"
+        );
+        assert_eq!(display(cells, (4, 3)), "=1+1", "{ext}");
+    }
+    Ok(())
+}
+
+#[test]
+fn text_formats_and_encoding() -> Result<()> {
+    let body = "编号;备注;文字\r\n001;\"甲;乙\n\"\"中文\"\"\";=2+2\r\n";
+    let mut sources = vec![
+        body.as_bytes().to_vec(),
+        encoding_rs::GB18030.encode(body).0.to_vec(),
+    ];
+    sources.push(
+        [
+            vec![255, 254],
+            body.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        ]
+        .concat(),
+    );
+    for data in sources {
+        let sheets = table_io::open("csv", data)?;
+        for ext in ["csv", "tsv", "psv", "txt", "html"] {
+            let out = table_io::encode(&sheets, 0, ext)?;
+            let result = table_io::open(ext, out)?;
+            assert_eq!(display(&result[0].cells, (0, 1)), "001", "{ext}");
+            assert_eq!(
+                display(&result[0].cells, (1, 1)),
+                "甲;乙\n\"中文\"",
+                "{ext}"
+            );
+            assert_eq!(display(&result[0].cells, (2, 1)), "=2+2", "{ext}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn export_only_does_not_lose_workbook() -> Result<()> {
+    let mut session = Session::new(book(), Some("original.xlsm".into()));
+    let Doc::Book(s) = &mut session.doc else {
+        unreachable!()
+    };
+    Arc::make_mut(&mut s[1].cells).insert(
+        (0, 0),
+        Cell {
+            raw: "第二页".into(),
+            ..Default::default()
+        },
+    );
+    session.view.page = 1;
+    session.dirty = true;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("second.csv");
+    session.write_to(path.clone(), "csv")?;
+    assert!(session.dirty && session.imported);
+    assert_eq!(session.name(), "original.xlsm");
+    assert_eq!(session.default_ext(), "xlsx");
+    let sheets = table_io::open("csv", std::fs::read(path)?)?;
+    assert_eq!(display(&sheets[0].cells, (0, 0)), "第二页");
+    Ok(())
+}
+
+#[test]
+fn compatibility_formats() -> Result<()> {
+    let xml = r#"<?xml version="1.0"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="S"><Table><Row><Cell><Data ss:Type="String">Hello</Data></Cell></Row></Table></Worksheet></Workbook>"#;
+    let fods = r#"<?xml version="1.0" encoding="UTF-8"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet" office:version="1.3"><office:body><office:spreadsheet><table:table table:name="Sheet1"><table:table-row><table:table-cell office:value-type="string"><text:p>Hello</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document>"#;
+    let mut files = vec![
+        ("fods", fods.as_bytes().to_vec()),
+        ("xml", xml.as_bytes().to_vec()),
+        ("xls", b"<table><tr><td>Hello</td></tr></table>".to_vec()),
+    ];
+    let mut s = Sheet::new(1);
+    Arc::make_mut(&mut s.cells).insert(
+        (0, 0),
+        Cell {
+            raw: "Hello".into(),
+            ..Default::default()
+        },
+    );
+    let sheets = &[s];
+    for (ext, fmt) in [
+        ("xlsm", "xlsx"),
+        ("xltm", "xltx"),
+        ("xlt", "xls"),
+        ("ots", "ods"),
+        ("et", "xls"),
+        ("ett", "xlsx"),
+    ] {
+        files.push((ext, table_io::encode(sheets, 0, fmt)?))
+    }
+    for (ext, source) in files {
+        let sheets = table_io::open(ext, source)?;
+        assert_eq!(display(&sheets[0].cells, (0, 0)), "Hello", "{ext}")
+    }
+    Ok(())
 }
 
 #[test]
@@ -321,6 +482,24 @@ fn headless_workspace() {
 fn samples() -> Result<()> {
     let dir = Path::new("target/samples");
     std::fs::create_dir_all(dir)?;
+    if let Doc::Book(sheets) = book() {
+        for &(ext, _) in table_io::OUTPUT {
+            write_file(
+                &dir.join(format!("test.{ext}")),
+                &table_io::encode(&sheets, 0, ext)?,
+            )?;
+        }
+    }
+    if let Ok(path) = std::env::var("NKG_EXCEL_FIXTURES") {
+        for (ext, name) in [
+            ("xlsb", "xlsb/book.xlsb"),
+            ("xls", "xls_fixtures/formulas.xls"),
+            ("ods", "ods/excel-types.ods"),
+        ] {
+            let sheets = table_io::open(ext, std::fs::read(Path::new(&path).join(name))?)?;
+            assert!(!sheets[0].cells.is_empty());
+        }
+    }
     for doc in [book(), deck(), ink_pdf(), word_doc()] {
         write_file(
             &dir.join(format!("test.{}", EXT[doc.kind()])),
